@@ -138,23 +138,27 @@ public class MoquiStart {
             initSystemProperties(moquiStartLoader, false, argMap);
             Process esProcess = argMap.containsKey("no-run-es") ? null : checkStartElasticSearch();
 
+            boolean successfullLoad = true;
             try {
                 System.out.println("Loading data with args " + argMap);
                 Class<?> c = moquiStartLoader.loadClass("org.moqui.Moqui");
                 Method m = c.getMethod("loadData", Map.class);
                 m.invoke(null, argMap);
-            } catch (Exception e) {
+            } catch (Throwable e) {
+                successfullLoad = false;
                 System.out.println("Error loading or running Moqui.loadData with args [" + argMap + "]: " + e.toString());
                 e.printStackTrace();
+            } finally {
+                checkStopElasticSearch(esProcess);
+                System.exit(successfullLoad ? 0 : 1);
             }
-            checkStopElasticSearch(esProcess);
-            System.exit(0);
         }
 
         // ===== Done trying specific commands, so load the embedded server
 
         // Get a start loader with loadWebInf=false since the container will load those we don't want to here (would be on classpath twice)
-        StartClassLoader moquiStartLoader = new StartClassLoader(reportJarsUnused);
+        // NOTE DEJ20210520: now always using StartClassLoader because of breaking classloader changes in 9.4.37 (likely from https://github.com/eclipse/jetty.project/pull/5894)
+        StartClassLoader moquiStartLoader = new StartClassLoader(true);
         Thread.currentThread().setContextClassLoader(moquiStartLoader);
 
         // NOTE: not using MoquiShutdown hook any more, let Jetty stop everything
@@ -261,7 +265,8 @@ public class MoquiStart {
             }
             serverClass.getMethod("setHandler", handlerClass).invoke(server, webapp);
 
-            if (reportJarsUnused) webappClass.getMethod("setClassLoader", ClassLoader.class).invoke(webapp, moquiStartLoader);
+            // NOTE DEJ20210520: now always using StartClassLoader because of breaking classloader changes in 9.4.37 (likely from https://github.com/eclipse/jetty.project/pull/5894)
+            webappClass.getMethod("setClassLoader", ClassLoader.class).invoke(webapp, moquiStartLoader);
 
             // WebSocket
             Object wsContainer = wsInitializerClass.getMethod("configureContext", scHandlerClass).invoke(null, webapp);

@@ -1,12 +1,12 @@
 /*
- * This software is in the public domain under CC0 1.0 Universal plus a 
+ * This software is in the public domain under CC0 1.0 Universal plus a
  * Grant of Patent License.
- * 
+ *
  * To the extent possible under law, the author(s) have dedicated all
  * copyright and related and neighboring rights to this software to the
  * public domain worldwide. This software is distributed without any
  * warranty.
- * 
+ *
  * You should have received a copy of the CC0 Public Domain Dedication
  * along with this software (see the LICENSE.md file). If not, see
  * <http://creativecommons.org/publicdomain/zero/1.0/>.
@@ -24,6 +24,7 @@ import org.apache.shiro.subject.PrincipalCollection
 import org.apache.shiro.util.SimpleByteSource
 import org.moqui.BaseArtifactException
 import org.moqui.Moqui
+import org.moqui.context.SecondFactorRequiredException
 import org.moqui.entity.EntityCondition
 import org.moqui.entity.EntityList
 import org.moqui.entity.EntityValue
@@ -98,18 +99,24 @@ class MoquiShiroRealm implements Realm, Authorizer {
                 Timestamp reEnableTime = new Timestamp(newUserAccount.getTimestamp("disabledDateTime").getTime() + (disabledMinutes.intValue()*60I*1000I))
                 if (reEnableTime > eci.user.nowTimestamp) {
                     // only blow up if the re-enable time is not passed
-                    eci.service.sync().name("org.moqui.impl.UserServices.incrementUserAccountFailedLogins")
+                    eci.service.sync().name("org.moqui.impl.UserServices.increment#UserAccountFailedLogins")
                             .parameter("userId", newUserAccount.userId).requireNewTransaction(true).call()
                     throw new ExcessiveAttemptsException(eci.resource.expand('Authenticate failed for user ${newUserAccount.username} because account is disabled and will not be re-enabled until ${reEnableTime} [DISTMP].',
                             '', [newUserAccount:newUserAccount, reEnableTime:reEnableTime]))
                 }
             } else {
                 // account permanently disabled
-                eci.service.sync().name("org.moqui.impl.UserServices.incrementUserAccountFailedLogins")
+                eci.service.sync().name("org.moqui.impl.UserServices.increment#UserAccountFailedLogins")
                         .parameters((Map<String, Object>) [userId:newUserAccount.userId]).requireNewTransaction(true).call()
                 throw new DisabledAccountException(eci.resource.expand('Authenticate failed for user ${newUserAccount.username} because account is disabled and is not schedule to be automatically re-enabled [DISPRM].',
                         '', [newUserAccount:newUserAccount]))
             }
+        }
+
+        Timestamp terminateDate = (Timestamp) newUserAccount.getNoCheckSimple("terminateDate")
+        if (terminateDate != (Timestamp) null && System.currentTimeMillis() > terminateDate.getTime()) {
+            throw new DisabledAccountException(eci.resource.expand('User account ${newUserAccount.username} was terminated at ${ec.l10n.format(newUserAccount.terminateDate, null)} [TERM].',
+                    '', [newUserAccount:newUserAccount]))
         }
 
         return newUserAccount
@@ -261,6 +268,24 @@ class MoquiShiroRealm implements Realm, Authorizer {
                     ecfi.serviceFacade.sync().name("org.moqui.impl.UserServices.increment#UserAccountFailedLogins")
                             .parameters((Map<String, Object>) [userId:newUserAccount.userId]).requireNewTransaction(true).call()
                     throw new IncorrectCredentialsException(ecfi.resource.expand('Password incorrect for username ${username}','',[username:username]))
+                } else {
+                    // if the user's credentials are correct, check if the user requires an additional authentication factor step
+
+                    boolean userRequireAuthc = false
+                    long userAuthcFactorCount = eci.entityFacade.find("moqui.security.UserAuthcFactor")
+                            .conditionDate(null, null, null).condition("userId", userId).disableAuthz().count()
+                    if (userAuthcFactorCount > 0) userRequireAuthc = true
+                    if (!userRequireAuthc) {
+                        long userGroupCount = eci.entityFacade.find("moqui.security.UserGroup")
+                                .condition("userGroupId", EntityCondition.IN, eci.userFacade.getUserGroupIdSet(userId))
+                                .condition("requireAuthcFactor", "Y").disableAuthz().count()
+                        if (userGroupCount > 0) userRequireAuthc = true
+                    }
+
+                    // if the user requires authentication, throw a SecondFactorRequiredException so that UserFacadeImpl.groovy can catch the error and perform the appropriate action.
+                    if (userRequireAuthc) {
+                        throw new SecondFactorRequiredException(ecfi.resource.expand('User ${username} requires an authentication code to login','',[username:username]))
+                    }
                 }
             }
 

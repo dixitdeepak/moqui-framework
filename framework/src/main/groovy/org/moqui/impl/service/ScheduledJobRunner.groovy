@@ -32,6 +32,7 @@ import org.slf4j.LoggerFactory
 
 import java.sql.Timestamp
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZonedDateTime
 
 /**
@@ -69,6 +70,13 @@ class ScheduledJobRunner implements Runnable {
 
     @Override
     synchronized void run() {
+        try {
+            runInternal()
+        } catch (Throwable t) {
+            logger.error("Uncaught Throwable in ScheduledJobRunner, catching and suppressing to avoid removal from scheduler", t)
+        }
+    }
+    void runInternal() {
         ZonedDateTime now = ZonedDateTime.now()
         long nowMillis = now.toInstant().toEpochMilli()
         Timestamp nowTimestamp = new Timestamp(nowMillis)
@@ -83,19 +91,25 @@ class ScheduledJobRunner implements Runnable {
         try {
             // make sure no transaction is in place, shouldn't be any so try to commit if there is one
             if (ecfi.transactionFacade.isTransactionInPlace()) {
-                logger.warn("Found transaction in place in ServiceJobRunner thread, trying to commit")
-                ecfi.transactionFacade.commit()
+                logger.error("Found transaction in place in ScheduledJobRunner thread ${Thread.currentThread().getName()}, trying to commit")
+                try {
+                    ecfi.transactionFacade.destroyAllInThread()
+                } catch (Exception e) {
+                    logger.error("ScheduledJobRunner commit in place transaction failed for thread ${Thread.currentThread().getName()}", e)
+                }
             }
 
             // find scheduled jobs
-            EntityList serviceJobList = efi.find("moqui.service.job.ServiceJob").useCache(true)
-                    .condition("cronExpression", EntityCondition.ComparisonOperator.NOT_EQUAL, null).list()
+            EntityList serviceJobList = efi.find("moqui.service.job.ServiceJob").useCache(false)
+                    .condition("cronExpression", EntityCondition.ComparisonOperator.NOT_EQUAL, null)
+                    .orderBy("jobName").list()
             serviceJobList.filterByDate("fromDate", "thruDate", nowTimestamp)
             int serviceJobListSize = serviceJobList.size()
             for (int i = 0; i < serviceJobListSize; i++) {
                 EntityValue serviceJob = (EntityValue) serviceJobList.get(i)
                 String jobName = (String) serviceJob.jobName
-                if ("Y".equals(serviceJob.paused)) {
+                // a job is ACTIVE if the paused field is null or 'N', so skip for any other value for paused (Y, T, whatever)
+                if (serviceJob.paused != null && !"N".equals(serviceJob.paused)) {
                     jobsPaused++
                     continue
                 }
@@ -241,6 +255,29 @@ class ScheduledJobRunner implements Runnable {
     }
 
     static ExecutionTime getExecutionTime(String cronExpression) { return ExecutionTime.forCron(getCron(cronExpression)) }
+
+    /** Use to determine if it is time to run again, if returns true then run and if false don't run.
+     * See if lastRun is before last scheduled run time based on cronExpression and nowTimestamp (defaults to current date/time) */
+    static boolean isLastRunBeforeLastSchedule(String cronExpression, Timestamp lastRun, String description, Timestamp nowTimestamp) {
+        try {
+            if (lastRun == (Timestamp) null) return true
+            ZonedDateTime now = nowTimestamp != (Timestamp) null ?
+                    ZonedDateTime.ofInstant(Instant.ofEpochMilli(nowTimestamp.getTime()), ZoneId.systemDefault()) :
+                    ZonedDateTime.now()
+            def lastRunDt = ZonedDateTime.ofInstant(Instant.ofEpochMilli(lastRun.getTime()), now.getZone())
+
+            ExecutionTime executionTime = getExecutionTime(cronExpression)
+            ZonedDateTime lastSchedule = executionTime.lastExecution(now).get()
+
+            if (lastSchedule == null) return false
+            if (lastRunDt == null) return true
+
+            return lastRunDt.isBefore(lastSchedule)
+        } catch (Throwable t) {
+            logger.error("Error processing Cron Expression ${cronExpression} and Last Run ${lastRun} for ${description}, skipping", t)
+            return false
+        }
+    }
 
     static String getCronDescription(String cronExpression, Locale locale, boolean handleInvalid) {
         if (cronExpression == null || cronExpression.isEmpty()) return null
